@@ -28,6 +28,7 @@ Place in src/supervised_learning/ (next to predict.py).
 import os
 import gc
 import json
+import time
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -36,6 +37,7 @@ import numpy as np
 import pandas as pd
 import torch
 import matplotlib.pyplot as plt
+from tqdm.auto import tqdm
 from scipy import stats
 
 from ..data.data_processor_for_shards import ShardProcessor
@@ -43,13 +45,14 @@ from .training import create_processor_from_shards
 from ..rl.replay_buffer import DynamicDeepHitTransformerDataset
 from . import predict as ddh_predict
 from ..rl.analysis.runs import DDH_FAMILY, Study, make_study
+from ..rl.analysis import model_locations as loc
 from ..rl.analysis.models import LoadedModel, load_study_models
 from ..rl.analysis.data import (  # noqa: F401  (re-exported for the notebook)
     ddh_prediction_path as prediction_path, is_ensemble_file, load_ensemble_health_score,
     ddh_dataset_path as dataset_filepath, load_ddh_dataset as load_dataset, load_ddh_datasets as load_datasets,
 )
 from .dynamic_deephit_evaluation import (
-    calculate_c_index, calculate_brier_score, calculate_roc_and_prc, calculate_all_bin_ece,
+    calculate_c_index, calculate_c_index_fast, calculate_brier_score, calculate_roc_and_prc, calculate_all_bin_ece,
 )
 
 VARIANTS = {"with_actions": True, "without_actions": False}
@@ -359,7 +362,9 @@ def _to_py(results):
 
 def bootstrap_evaluation_all_samples(predictions, dataset, n_bootstrap_samples=100,
                                      resample_unit="stay", c_index_max_rows=10000,
-                                     rng_seed=0, save_dir=None, overwrite=False):
+                                     rng_seed=0, save_dir=None, overwrite=False,
+                                     metrics=("c_index", "brier_score", "roc_prc", "ece"),
+                                     progress=True, desc=None, fast_c_index=True, max_rows=None):
     """Bootstrap that keeps every sample.
 
     Differences from predict.bootstrap_evaluation:
@@ -370,8 +375,18 @@ def bootstrap_evaluation_all_samples(predictions, dataset, n_bootstrap_samples=1
         stay are strongly correlated; "timestep" reproduces the original scheme;
       - time_to_event/event come from the dataset file, because they are
         excluded when predictions are saved to h5.
+    metrics selects which of c_index, brier_score, roc_prc, ece to compute (each is cached in its own
+    file); progress shows a bar with the time spent per metric, to see which one dominates.
+    fast_c_index=True uses calculate_c_index_fast (exact, same value as calculate_c_index on the same rows,
+    about 1000x faster) on ALL rows of the bootstrap sample; False reproduces the original, which compares
+    every pair among at most c_index_max_rows randomly drawn rows (about 2.5 s per sample at 10k rows).
+    max_rows: after resampling stays, keep a random subset of this many rows (without replacement) and compute
+    every metric on it. Cost is roughly proportional to the rows, so this is what makes a bootstrap over a
+    million-row test set feasible. The rows are a uniform draw from the resampled rows, so pooled metrics
+    stay unbiased; the bootstrap interval is slightly wider because it now also includes this row-sampling
+    noise. None keeps every row.
     """
-    names = ["c_index", "brier_score", "roc_prc", "ece"]
+    names = list(metrics)
     paths = {n: os.path.join(save_dir, f"{n}_bootstrap_samples_{resample_unit}.json")
              for n in names} if save_dir else {}
     if paths and not overwrite and all(os.path.exists(p) for p in paths.values()):
@@ -387,7 +402,19 @@ def bootstrap_evaluation_all_samples(predictions, dataset, n_bootstrap_samples=1
 
     rng = np.random.default_rng(rng_seed)
     samples = {n: [] for n in names}
-    for _ in range(n_bootstrap_samples):
+    spent = {n: 0.0 for n in names}
+    calls = {
+        "c_index": (lambda lg, tt, ev, rw, cr: calculate_c_index_fast(lg[rw], tt[rw], ev[rw])) if fast_c_index
+        else (lambda lg, tt, ev, rw, cr: calculate_c_index(lg[cr], tt[cr], ev[cr], random_sample=True)),
+        "brier_score": lambda lg, tt, ev, rw, cr: calculate_brier_score(lg[rw], tt[rw], ev[rw]),
+        "roc_prc": lambda lg, tt, ev, rw, cr: calculate_roc_and_prc(lg[rw], tt[rw], ev[rw]),
+        "ece": lambda lg, tt, ev, rw, cr: calculate_all_bin_ece(lg[rw].numpy(), tt[rw].numpy(), ev[rw].numpy()),
+    }
+    unknown = set(names) - set(calls)
+    if unknown:
+        raise ValueError(f"unknown metrics {sorted(unknown)}")
+    bar = tqdm(range(n_bootstrap_samples), desc=desc or "bootstrap", disable=not progress, leave=False)
+    for _ in bar:
         if resample_unit == "stay":
             stays = rng.choice(len(stay_rows), size=len(stay_rows), replace=True)
             rows = np.concatenate([stay_rows[s] for s in stays])
@@ -395,16 +422,16 @@ def bootstrap_evaluation_all_samples(predictions, dataset, n_bootstrap_samples=1
             rows = rng.choice(logits.shape[0], size=logits.shape[0], replace=True)
         else:
             raise ValueError(resample_unit)
+        if max_rows and len(rows) > max_rows:
+            rows = rows[rng.choice(len(rows), max_rows, replace=False)]
         c_rows = rows if len(rows) <= c_index_max_rows else rng.choice(rows, c_index_max_rows, replace=False)
-
-        samples["c_index"].append(_to_py(calculate_c_index(
-            logits[c_rows], time_to_event[c_rows], event_label[c_rows], random_sample=True)))
-        samples["brier_score"].append(_to_py(calculate_brier_score(
-            logits[rows], time_to_event[rows], event_label[rows])))
-        samples["roc_prc"].append(_to_py(calculate_roc_and_prc(
-            logits[rows], time_to_event[rows], event_label[rows])))
-        samples["ece"].append(_to_py(calculate_all_bin_ece(
-            logits[rows].numpy(), time_to_event[rows].numpy(), event_label[rows].numpy())))
+        for n in names:
+            t0 = time.perf_counter()
+            samples[n].append(_to_py(calls[n](logits, time_to_event, event_label, rows, c_rows)))
+            spent[n] += time.perf_counter() - t0
+        bar.set_postfix({n: f"{t:.0f}s" for n, t in spent.items()})
+    if progress:
+        print(f"{desc or 'bootstrap'}: seconds per sample " + ", ".join(f"{n} {t / n_bootstrap_samples:.2f}" for n, t in spent.items()))
 
     samples = {n: ddh_predict._to_jsonable(v) for n, v in samples.items()}
     for n, p in paths.items():
@@ -818,3 +845,300 @@ def plot_event_study(hs_by_model, index_ptr, onsets, pre=12, post=24, save_path=
         fig.savefig(save_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     return fig
+
+
+# ----------------------------------------------------------------------------
+# Figure 1: does the health score behave? (health score by outcome, aligned on the end of the stay)
+# ----------------------------------------------------------------------------
+# Okabe-Ito blue / vermillion: pass the dataviz palette checks (CVD dE 22, contrast >= 3:1 on white)
+OUTCOME_COLOURS = {"discharge": "#0072B2", "death": "#D55E00"}
+
+
+def health_score_before_outcome(health_score, index_ptr, event, hours=72, died_value=1, min_stay_hours=1):
+    """
+    Health score over the last `hours` hours of every stay, one row per stay, split by outcome.
+
+    health_score : (N,) per-row health score (e.g. the seed-averaged one)
+    index_ptr    : (S+1,) row where each stay starts
+    event        : (S,) per-stay outcome; `died_value` marks death, anything else is discharge
+    Column -1 is the stay's final hour, column -k the k-th hour before it. Stays shorter than `hours`
+    are padded with NaN at the front, so use the returned counts (non-NaN per column) to see how many
+    stays contribute at each distance from the end. min_stay_hours drops very short stays.
+    Returns {"discharge": (n, hours) array, "death": (n, hours) array}.
+    """
+    hs = np.asarray(health_score, dtype=float)
+    ptr = np.asarray(index_ptr)
+    event = np.asarray(event)
+    if len(event) != len(ptr) - 1:
+        raise ValueError(f"event has {len(event)} stays but index_ptr describes {len(ptr) - 1}")
+    out = {"discharge": [], "death": []}
+    for i in range(len(ptr) - 1):
+        a, b = ptr[i], ptr[i + 1]
+        if b - a < min_stay_hours:
+            continue
+        row = np.full(hours, np.nan)
+        seg = hs[max(a, b - hours):b]
+        row[hours - len(seg):] = seg
+        out["death" if event[i] == died_value else "discharge"].append(row)
+    return {k: np.vstack(v) if v else np.empty((0, hours)) for k, v in out.items()}
+
+
+def bootstrap_mean_curve(matrix, n_boot=500, ci=95, rng_seed=0, min_stays=20):
+    """
+    Column-wise mean over stays (NaN ignored) with a stay-level bootstrap interval.
+    Columns with fewer than `min_stays` stays are returned as NaN. Returns (mean, lo, hi, n_per_column).
+    """
+    m = np.asarray(matrix, dtype=float)
+    n_per_col = (~np.isnan(m)).sum(axis=0)
+    mean = np.where(n_per_col >= min_stays, np.nanmean(m, axis=0), np.nan)
+    rng = np.random.default_rng(rng_seed)
+    boots = np.empty((n_boot, m.shape[1]))
+    for b in range(n_boot):
+        boots[b] = np.nanmean(m[rng.integers(0, len(m), len(m))], axis=0)
+    tail = (100 - ci) / 2
+    lo, hi = np.nanpercentile(boots, [tail, 100 - tail], axis=0)
+    keep = n_per_col >= min_stays
+    return mean, np.where(keep, lo, np.nan), np.where(keep, hi, np.nan), n_per_col
+
+
+def plot_hs_before_outcome(ax, aligned, title=None, n_boot=500, rng_seed=0):
+    """
+    Two outcome curves on `ax`: mean health score against hours before the stay ended (0 = last hour),
+    with a bootstrap band over stays, each curve labelled directly with its outcome and n stays.
+    aligned: output of health_score_before_outcome. Returns {outcome: (mean, lo, hi, n_per_column)}.
+    """
+    results = {}
+    for outcome, matrix in aligned.items():
+        if len(matrix) == 0:
+            continue
+        mean, lo, hi, n = bootstrap_mean_curve(matrix, n_boot=n_boot, rng_seed=rng_seed)
+        hours_before = np.arange(matrix.shape[1])[::-1]          # last column = 0 hours before the end
+        colour = OUTCOME_COLOURS[outcome]
+        ax.fill_between(hours_before, lo, hi, color=colour, alpha=0.18, lw=0)
+        ax.plot(hours_before, mean, color=colour, lw=2, label=f"{outcome} (n={len(matrix)})")
+        results[outcome] = (mean, lo, hi, n)
+    ax.invert_xaxis()                                            # time runs left to right, ending at 0
+    ax.set_xlabel("Hours before end of stay")
+    ax.set_ylabel("Health score")
+    if title:
+        ax.set_title(title, loc="left", fontsize=10)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.grid(axis="y", color="#e5e5e5", lw=0.6)
+    ax.legend(frameon=False, fontsize=8)
+    return results
+
+
+# ----------------------------------------------------------------------------
+# Figure 1 panel data: reward model (main figure) vs state model (appendix)
+# ----------------------------------------------------------------------------
+
+def check_regenerated_matches_ensemble(models, split, ensemble, atol=1e-3):
+    """
+    Check that per-seed predictions regenerated with run_predictions reproduce the saved ensemble.
+
+    models   : ONE variant's {seed: LoadedModel} (the reward models)
+    ensemble : dict from load_ensemble_health_score with keys health_score, health_score_seeds, seeds
+    Compares each seed's regenerated health score with its column of health_score_seeds, and the
+    seed mean with health_score. Raises if the largest absolute difference exceeds atol.
+    Returns (hs_by_seed, meta) as load_health_scores does.
+    """
+    hs_by_seed, meta = load_health_scores(models, split)
+    if list(hs_by_seed) != list(ensemble["seeds"]):
+        raise ValueError(f"seeds differ: regenerated {list(hs_by_seed)} vs ensemble {list(ensemble['seeds'])}")
+    if not np.array_equal(np.asarray(meta["index_ptr"]), np.asarray(ensemble["index_ptr"])):
+        raise ValueError("index_ptr differs between regenerated predictions and the ensemble file")
+    saved = np.asarray(ensemble["health_score_seeds"])
+    worst_seed = max(np.abs(hs_by_seed[s] - saved[:, i]).max() for i, s in enumerate(hs_by_seed))
+    worst_mean = np.abs(np.mean(list(hs_by_seed.values()), axis=0) - np.asarray(ensemble["health_score"])).max()
+    print(f"max |regenerated - saved|: per seed {worst_seed:.2e}, seed mean {worst_mean:.2e} (atol {atol})")
+    if max(worst_seed, worst_mean) > atol:
+        raise RuntimeError("regenerated predictions do not match the saved ensemble")
+    return hs_by_seed, meta
+
+
+def ensemble_seed_scores(ensemble):
+    """{seed: (N,) health score} from a loaded ensemble file (columns of health_score_seeds)."""
+    return {s: np.asarray(ensemble["health_score_seeds"])[:, i] for i, s in enumerate(ensemble["seeds"])}
+
+
+def compare_reward_and_state_models(reward_hs, state_hs_by_seed, index_ptr):
+    """
+    How close the reward model's health score and reward are to the state model's.
+
+    reward_hs        : (N,) seed-averaged health score of the reward model
+    state_hs_by_seed : {seed: (N,)} health score of each state-model seed (averaged here)
+    Health-score agreement is pooled and within-stay; reward agreement is on the hour-to-hour change,
+    which is what the RL agent receives. Returns a one-column DataFrame.
+    """
+    index_ptr = np.asarray(index_ptr)
+    state_hs = np.mean(list(state_hs_by_seed.values()), axis=0)
+    r_rew, r_st = within_stay_reward(reward_hs, index_ptr), within_stay_reward(state_hs, index_ptr)
+    nz = (r_rew != 0) & (r_st != 0)
+    out = {
+        "health_score_pearson": stats.pearsonr(reward_hs, state_hs)[0],
+        "health_score_within_stay_pearson": stats.pearsonr(_demean_within_stays(reward_hs, index_ptr),
+                                                           _demean_within_stays(state_hs, index_ptr))[0],
+        "health_score_mean_abs_diff": np.abs(reward_hs - state_hs).mean(),
+        "reward_pearson": stats.pearsonr(r_rew, r_st)[0],
+        "reward_same_sign": float(np.mean(np.sign(r_rew[nz]) == np.sign(r_st[nz]))),
+    }
+    return pd.DataFrame.from_dict(out, orient="index", columns=["value"])
+
+
+def paired_bootstrap_difference(boot_a, boot_b, metrics=None):
+    """
+    Difference (a - b) in bootstrap metrics between two model sets evaluated on the same stays.
+
+    boot_a, boot_b : {seed: samples} from bootstrap_evaluation_all_samples, run with the same rng_seed and
+    n_bootstrap_samples so that sample i resamples the same stays in both. Each sample's value is
+    averaged over seeds first, so the difference compares the seed-averaged performance.
+    Returns a DataFrame: metric, mean difference, 2.5 and 97.5 percentiles over bootstrap samples.
+    """
+    if metrics is None:
+        metrics = list(next(iter(boot_a.values())))
+    def per_sample(boot):
+        by_key = {}
+        for samples in boot.values():
+            for metric in metrics:
+                for i, sample in enumerate(samples[metric]):
+                    for key, value in _flatten_scalars(sample):
+                        by_key.setdefault(f"{metric}.{key}" if key else metric, {}).setdefault(i, []).append(value)
+        return {k: np.array([np.mean(v[i]) for i in sorted(v)]) for k, v in by_key.items()}
+
+    a, b = per_sample(boot_a), per_sample(boot_b)
+    rows = []
+    for key in a:
+        d = a[key] - b[key]
+        rows.append(dict(metric=key, mean_diff=d.mean(), ci_low=np.percentile(d, 2.5),
+                         ci_high=np.percentile(d, 97.5)))
+    return pd.DataFrame(rows)
+
+
+# ----------------------------------------------------------------------------
+# Figure 1: loading every model kind of a hospital with a few calls
+# ----------------------------------------------------------------------------
+# Three kinds of Dynamic-DeepHit model per hospital (five seeds each):
+#   reward     with_actions/for_rewards   last timestep's action masked; its seed-AVERAGED health score
+#                                         (the saved ensemble) is the RL reward -> main figure
+#   state      with_actions/for_states    each seed's own latents are the RL states for the matching RL seed;
+#                                         health scores stay per seed                  -> appendix
+#   no_actions without_actions            no actions at all (shows the policy is not recovering the action
+#                                         from the reward); health score is averaged, states are not -> appendix
+# "scores" says where a kind's health score comes from: the saved ensemble file (seed average used downstream)
+# or the individual seeds' prediction files.
+FIGURE_MODEL_KINDS = {
+    "reward": dict(action_inclusion="with_actions", purpose="for_rewards", scores="ensemble"),
+    "state": dict(action_inclusion="with_actions", purpose="for_states", scores="seeds"),
+    "no_actions": dict(action_inclusion="without_actions", purpose=None, scores="ensemble"),
+}
+
+
+def load_figure_hospital(hospital, models_root, splits=("test",), kinds=tuple(FIGURE_MODEL_KINDS)):
+    """
+    Load every model kind of one hospital and the data they share.
+
+    Returns a namespace with .hospital, .models ({kind: {seed: LoadedModel}}), .data ({split: processor})
+    and empty caches .scores, .boot and .boot_summary that the functions below fill. All kinds are assumed
+    to use the same data (as the earlier notebook did when it shared one set of processors between variants);
+    the datasets are loaded once, through the first kind.
+    """
+    models = {}
+    for kind in kinds:
+        spec = FIGURE_MODEL_KINDS[kind]
+        variant = spec["action_inclusion"]
+        d = loc.sweep_dir(models_root, "dynamic_deephit", hospital, action_inclusion=variant,
+                          purpose=spec["purpose"], five_seeds=True)
+        study = make_ddh_study({variant: d}, name=f"{hospital}_{kind}")
+        models[kind] = load_ddh_models(study)[variant]
+    first = kinds[0]
+    data = load_datasets({FIGURE_MODEL_KINDS[first]["action_inclusion"]: models[first]}, splits=splits)
+    return SimpleNamespace(hospital=hospital, models=models, data=data, scores={}, boot={}, boot_summary={})
+
+
+def _load_kind_ensemble(h, kind, split):
+    path = prediction_path(ensemble_dir(h.models[kind]), split)
+    return load_ensemble_health_score(
+        path, keys=("health_score", "health_score_seeds", "stay_ids", "index_ptr"))
+
+
+def prepare_predictions(h, split="test", kinds=None, atol=1e-3):
+    """
+    Make sure every kind has per-seed predictions for `split` (existing files are skipped), and for the kinds
+    whose health score is a saved ensemble, check that the regenerated per-seed scores reproduce it.
+    """
+    for kind in kinds or h.models:
+        print(f"-- {h.hospital} / {kind}")
+        run_predictions(h.models[kind], h.data, splits=(split,))
+        if FIGURE_MODEL_KINDS[kind]["scores"] == "ensemble":
+            check_regenerated_matches_ensemble(h.models[kind], split, _load_kind_ensemble(h, kind, split), atol=atol)
+
+
+def kind_scores(h, kind, split="test"):
+    """
+    Health scores of one kind: .hs_by_seed {seed: (N,)}, .hs_mean (N,) (the saved ensemble value for
+    "ensemble" kinds, else the seed mean), .index_ptr, .event, .source. Cached in h.scores.
+    """
+    key = (kind, split)
+    if key not in h.scores:
+        ddd = _dataset_dict(h.data[split])
+        if FIGURE_MODEL_KINDS[kind]["scores"] == "ensemble":
+            ens = _load_kind_ensemble(h, kind, split)
+            hs_by_seed, hs_mean, ptr = ensemble_seed_scores(ens), np.asarray(ens["health_score"]), ens["index_ptr"]
+        else:
+            hs_by_seed, meta = load_health_scores(h.models[kind], split)
+            hs_mean, ptr = np.mean(list(hs_by_seed.values()), axis=0), meta["index_ptr"]
+        if not np.array_equal(np.asarray(ptr), np.asarray(ddd["index_ptr"])):
+            raise ValueError(f"{h.hospital}/{kind}: index_ptr differs from the {split} dataset")
+        h.scores[key] = SimpleNamespace(hs_by_seed=hs_by_seed, hs_mean=hs_mean, index_ptr=np.asarray(ptr),
+                                        event=np.asarray(ddd["event"]), source=FIGURE_MODEL_KINDS[kind]["scores"])
+    return h.scores[key]
+
+
+def bootstrap_kind(h, kind, n_boot=200, rng_seed=0, metrics=("c_index", "brier_score", "ece"), fast_c_index=True,
+                   max_rows=50_000):
+    """
+    Stay-level bootstrap of every seed's test-set metrics for one kind. Results are cached as json in each run
+    folder (bootstrap_n<n_boot>/), so reruns are quick; the same rng_seed gives the same resampled stays for
+    every kind, which is what lets paired_bootstrap_difference pair them. `metrics` defaults to the ones the
+    figure uses (add "roc_prc" if needed). Each bootstrap sample keeps `max_rows` random rows of the resampled
+    stays (None = all rows, about 10 s per sample on a million rows); the cache folder name records it. Returns {seed: samples} and fills
+    h.boot[kind] and h.boot_summary[kind] (summarise_bootstrap's per-metric table).
+    """
+    dataset = _dataset_dict(h.data["test"])
+    preds = load_test_predictions(h.models[kind])
+    boot = {}
+    for seed, m in _seed_models(h.models[kind]):
+        save_dir = os.path.join(m.record.run_dir, f"bootstrap_n{n_boot}_seed{rng_seed}_rows{max_rows or 'all'}{'' if fast_c_index else '_cindex10k'}")
+        os.makedirs(save_dir, exist_ok=True)
+        boot[seed] = bootstrap_evaluation_all_samples(
+            preds[seed], dataset, n_bootstrap_samples=n_boot, resample_unit="stay",
+            rng_seed=rng_seed, save_dir=save_dir, metrics=metrics, fast_c_index=fast_c_index, max_rows=max_rows,
+            desc=f"{h.hospital}/{kind}/seed {seed}")
+    del preds
+    h.boot[kind] = boot
+    _, h.boot_summary[kind] = summarise_bootstrap({(kind, s): v for s, v in boot.items()})
+    return boot
+
+
+def compare_kinds(h, kind_a="reward", kind_b="state", split="test"):
+    """
+    Seed-averaged health score and reward of kind_a vs kind_b (compare_reward_and_state_models), and the
+    paired difference in test metrics (a - b; needs bootstrap_kind to have run for both).
+    Returns (comparison_df, metric_difference_df).
+    """
+    a, b = kind_scores(h, kind_a, split), kind_scores(h, kind_b, split)
+    if not np.array_equal(a.index_ptr, b.index_ptr):
+        raise ValueError("kinds are not on the same stays")
+    return (compare_reward_and_state_models(a.hs_mean, b.hs_by_seed, a.index_ptr),
+            paired_bootstrap_difference(h.boot[kind_a], h.boot[kind_b]))
+
+
+def time_bootstrap_sample(h, kind, n=3, rng_seed=0, max_rows=50_000):
+    """Seconds per bootstrap sample for each metric (first seed of `kind`), without caching anything."""
+    seed, m = _seed_models(h.models[kind])[0]
+    preds = load_test_predictions({seed: m})
+    dataset = _dataset_dict(h.data["test"])
+    print(f"{h.hospital}/{kind}: {len(dataset['index_ptr']) - 1} stays, {int(dataset['index_ptr'][-1])} rows")
+    bootstrap_evaluation_all_samples(preds[seed], dataset, n_bootstrap_samples=n, rng_seed=rng_seed,
+                                     desc="timing", progress=True, max_rows=max_rows)

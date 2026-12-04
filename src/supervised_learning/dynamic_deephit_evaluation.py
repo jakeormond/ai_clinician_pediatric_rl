@@ -248,6 +248,66 @@ def calculate_c_index(logits, time_to_event, event_label, random_sample=True) ->
 
 
 
+def calculate_c_index_fast(logits, time_to_event, event_label) -> Dict[str, float]:
+    """
+    Same quantity as calculate_c_index, computed exactly in O(K * T^2 * B log B) instead of O(K * T * B^2),
+    so it can use every row (no 10k subsample) and be repeated inside a bootstrap.
+
+    calculate_c_index compares, for each cause k and horizon t, every case i (event k, time_i <= t) with every
+    j that is valid, i.e. time_j >= time_i or event_j != k, and counts s_i > s_j (s = CIF of k at t).
+    Event times are integer bins, so the cases can be grouped by their bin a. For a case in bin a the invalid
+    rows are exactly those with event k and time < a; the number of rows with s_j < s_i is then a difference of
+    two searchsorted counts (all rows minus the invalid ones). Ties (s_j == s_i) count as not concordant,
+    as in the original. Self-comparison (j = i) is counted in comparable pairs, as in the original.
+    Returns the same dict as calculate_c_index.
+    """
+    B, K, T = logits.shape
+    with torch.inference_mode():
+        cif = calculate_cif(logits).cpu().numpy()                 # [B, K, T]
+        tt_t, ev_t = time_to_event.cpu(), event_label.cpu()
+        tt, ev = tt_t.numpy().astype(np.int64), ev_t.numpy().astype(np.int64)
+        C = np.full((K, T), np.nan)
+        for k in range(K):
+            is_k = ev == k
+            for t in range(T):
+                if not (is_k & (tt <= t)).any():
+                    continue
+                s = cif[:, k, t]
+                s_sorted = np.sort(s)
+                conc_total, comp_total = 0.0, 0.0
+                for a in range(t + 1):
+                    cases = is_k & (tt == a)
+                    n_cases = int(cases.sum())
+                    if n_cases == 0:
+                        continue
+                    s_i = s[cases]
+                    invalid = np.sort(s[is_k & (tt < a)])
+                    below_all = np.searchsorted(s_sorted, s_i, side="left")     # #j with s_j < s_i
+                    below_invalid = np.searchsorted(invalid, s_i, side="left")
+                    conc_total += float((below_all - below_invalid).sum())
+                    comp_total += float(n_cases * (B - len(invalid)))
+                C[k, t] = conc_total / comp_total if comp_total > 0 else np.nan
+        C = torch.from_numpy(C).float()
+        C_integrated_k = torch.nanmean(C, dim=1)
+        true_time_onehot = torch.zeros(B, T)
+        true_time_onehot.scatter_(1, tt_t.long().view(B, 1), 1.0)
+        true_cause_onehot = torch.zeros(B, K)
+        true_cause_onehot.scatter_(1, ev_t.view(B, 1).long(), 1.0)
+        event_occ = true_cause_onehot.unsqueeze(2) * true_time_onehot.unsqueeze(1)
+        E_k_t = event_occ.sum(dim=0)
+        denom_k = E_k_t.sum(dim=1)
+        denom_k_safe = torch.where(denom_k == 0, torch.tensor(1.0), denom_k)
+        C_weighted_k = (torch.nan_to_num(C) * E_k_t).sum(dim=1) / denom_k_safe
+        denom_all = denom_k_safe.sum()
+        C_weighted_multi = (C_weighted_k * denom_k_safe).sum() / denom_all
+        return {
+            "C_k_t": C,
+            "C_integrated_k": C_integrated_k,
+            "C_weighted_k": C_weighted_k,
+            "C_weighted_multi": C_weighted_multi.item()
+        }
+
+
 def calculate_brier_score(
     logits: torch.Tensor,
     time_to_event: torch.Tensor,
@@ -517,4 +577,3 @@ def calculate_all_bin_ece(logits, true_bins, true_events, n_calibration_bins=10)
         "summary_ece": summary_ece,
         "curve_data": curve_data
     }
-    

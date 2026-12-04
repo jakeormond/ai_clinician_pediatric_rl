@@ -1,4 +1,3 @@
-
 import wandb
 import os
 import importlib
@@ -28,7 +27,7 @@ import torch.nn.functional as F
 from ..utils.logging_utilities import wandb_init, generate_run_seed, get_job_id, can_reach_wandb
 from ..data.data_processor import DataProcessor
 from ..data.data_processor_for_shards import ShardProcessor
-from ..rl.replay_buffer import DynamicDeepHit_Lazy, worker_init_fn, DynamicDeepHit_InMemory, DynamicDeepHitTransformerDataset
+from ..rl.replay_buffer import DynamicDeepHit_Lazy, worker_init_fn, DynamicDeepHit_InMemory, DynamicDeepHitTransformerDataset, as_bool
 
 from ..utils.utilities import set_seed
 from ..rl.plotting import plot_c_and_brier_over_time, plot_auroc_prc_curves, plot_results
@@ -848,6 +847,11 @@ def train_with_hyperparameters(
     # Create replay buffers
     training_buffer, training_dataset = create_buffer(train_processor, batch_size, config_manager, shuffle=True)
     val_buffer, _ = create_buffer(val_processor, batch_size, config_manager, shuffle=False)
+
+    # what is logged must be what the Dataset actually applied
+    if as_bool(training_dataset.actions_shift) != as_bool(hyperparams['actions_shift']):
+        raise ValueError(f"Dataset used actions_shift={training_dataset.actions_shift} but the logged hyperparameter is "
+                         f"{hyperparams['actions_shift']}")
     
     # get total number of steps for scheduler if needed
     hyperparams['total_steps'] = n_epochs * len(training_buffer)

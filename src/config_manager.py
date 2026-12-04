@@ -700,6 +700,20 @@ class ConfigManager:
             if self.model_type != "dynamic_deephit":
                 self.training_config['action_mode'] = self.action_mode
 
+        # Dynamic-DeepHit transformer: settings that define the model variant come from the command line, but with
+        # best_hyperparameters training_config is the saved hyperparameter dict of the SEARCH run, which carries
+        # that run's values (CHOC has a single best_results.json shared by for_rewards and for_states).
+        # The command-line value is authoritative; say so whenever it replaces a different saved value.
+        if self.model_type == "dynamic_deephit_transformer":
+            for key in ("actions_shift", "include_actions_in_state"):
+                if hasattr(self, key):
+                    new_value = getattr(self, key)
+                    old_value = self.training_config.get(key)
+                    if old_value is not None and str(old_value).strip().lower() != str(new_value).strip().lower():
+                        print(f"training_config['{key}'] was {old_value!r} (saved best_results); "
+                              f"overriding with command-line value {new_value!r}")
+                    self.training_config[key] = new_value
+
         
     def add_fold(self, fold):
         """Add fold information to the config."""

@@ -19,6 +19,11 @@ TensorBatch = List[torch.Tensor]
 ai_clinician_dir = "/home/jake/Documents/AI_Clinician/"
 
 
+def as_bool(x):
+    """True/False from a bool or a string such as 'True' / 'false' (config values may be either)."""
+    return str(x).strip().lower() == "true"
+
+
 class RLDataset(Dataset):
     def __init__(self, processor: Dict[str, np.ndarray], use_n_step: bool = False, include_mc_returns: bool = False):
 
@@ -103,7 +108,17 @@ class DynamicDeepHitTransformerDataset(Dataset):
             config_manager,
             ):
         self.shuffle_inputs = config_manager.training_config.get('shuffle_inputs', False)
-        self.actions_shift = config_manager.training_config.get('actions_shift', False)
+        # config_manager.actions_shift is the single source of truth (it is also what training.py logs as a
+        # hyperparameter). A training_config copy of the key must agree: an earlier version read only
+        # training_config, so a config with actions_shift=True there silently overrode actions_shift=False
+        # set on the config manager (CHOC for_rewards models were trained that way).
+        self.actions_shift = as_bool(getattr(config_manager, 'actions_shift',
+                                             config_manager.training_config.get('actions_shift', False)))
+        _tc_shift = config_manager.training_config.get('actions_shift')
+        if _tc_shift is not None and as_bool(_tc_shift) != self.actions_shift:
+            raise ValueError(
+                f"actions_shift disagrees: config_manager.actions_shift={getattr(config_manager, 'actions_shift', None)!r} but "
+                f"training_config['actions_shift']={_tc_shift!r}. Make them the same (or remove the training_config key).")
         
         self.task = config_manager.training_config['name']
 

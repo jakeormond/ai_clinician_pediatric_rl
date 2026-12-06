@@ -227,10 +227,27 @@ def _w1(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.mean(np.abs(np.quantile(a, _U) - np.quantile(b, _U))))
 
 
-def dose_distribution_metrics(actions, clinician, dim, low_cut=0.05, high_cut=0.9) -> pd.DataFrame:
+def clinician_dose_floor(clinician, dim, quantile=0.0) -> float:
+    """
+    Smallest nonzero dose in the clinician data for dimension `dim` (quantile=0), or a low quantile of
+    the clinician's nonzero doses (e.g. 0.01 if the minimum is a single outlier). A recommended dose
+    below this is smaller than anything the data contains, so it is counted as "no dose" by
+    fire_rate_floor. Derived from the data alone: set it before looking at which alpha passes a gate.
+    """
+    x = clinician[:, dim]
+    nz = x[x > NONZERO]
+    if len(nz) == 0:
+        raise ValueError(f"no nonzero clinician doses in dim {dim}")
+    return float(np.quantile(nz, quantile))
+
+
+def dose_distribution_metrics(actions, clinician, dim, low_cut=0.05, high_cut=0.9,
+                              dose_floor=None) -> pd.DataFrame:
     """
     One row per (alpha, seed), on the NONZERO recommended doses of dimension `dim`:
       fire_rate   share of all rows with a dose > 0
+      fire_rate_floor  share of all rows with a dose >= dose_floor (default: the smallest nonzero
+                  clinician dose, see clinician_dose_floor); doses below it count as "no dose"
       w1          Wasserstein-1 distance of the nonzero dose distribution from the clinician's
                   (0 = identical; in dose units, so 0.1 means 0.1 of the full dose range on average)
       low_share   share of nonzero doses below low_cut (the very-low-dose tail)
@@ -238,29 +255,33 @@ def dose_distribution_metrics(actions, clinician, dim, low_cut=0.05, high_cut=0.
       median_nz   median nonzero dose
     """
     clin_nz = clinician[clinician[:, dim] > NONZERO, dim]
+    if dose_floor is None:
+        dose_floor = clinician_dose_floor(clinician, dim)
     rows = []
     for alpha in sorted(actions):
         for seed in sorted(actions[alpha]):
             x = actions[alpha][seed][:, dim]
             nz = x[x > NONZERO]
             rows.append({"alpha": alpha, "seed": seed, "fire_rate": float((x > NONZERO).mean()),
-                         "w1": _w1(nz, clin_nz), "low_share": float((nz < low_cut).mean()) if len(nz) else np.nan,
+                         "fire_rate_floor": float((x >= dose_floor).mean()), "w1": _w1(nz, clin_nz), "low_share": float((nz < low_cut).mean()) if len(nz) else np.nan,
                          "high_share": float((nz > high_cut).mean()) if len(nz) else np.nan,
                          "median_nz": float(np.median(nz)) if len(nz) else np.nan})
     return pd.DataFrame(rows)
 
 
-def clinician_reference(clinician, dim, low_cut=0.05, high_cut=0.9) -> dict:
+def clinician_reference(clinician, dim, low_cut=0.05, high_cut=0.9, dose_floor=None) -> dict:
     """The same metrics for the clinician (w1 = 0 by definition)."""
     x = clinician[:, dim]
     nz = x[x > NONZERO]
-    return {"fire_rate": float((x > NONZERO).mean()), "w1": 0.0, "low_share": float((nz < low_cut).mean()),
+    if dose_floor is None:
+        dose_floor = clinician_dose_floor(clinician, dim)
+    return {"fire_rate": float((x > NONZERO).mean()), "fire_rate_floor": float((x >= dose_floor).mean()), "w1": 0.0, "low_share": float((nz < low_cut).mean()),
             "high_share": float((nz > high_cut).mean()), "median_nz": float(np.median(nz))}
 
 
 def summarize_metrics(df: pd.DataFrame) -> pd.DataFrame:
     """Per-alpha mean / min / max across seeds for every metric (columns: (metric, stat))."""
-    return df.groupby("alpha")[["fire_rate", "w1", "low_share", "high_share", "median_nz"]].agg(["mean", "min", "max"])
+    return df.groupby("alpha")[["fire_rate", "fire_rate_floor", "w1", "low_share", "high_share", "median_nz"]].agg(["mean", "min", "max"])
 
 
 def plot_dose_metrics(df, clinician, dim, dim_name, low_cut=0.05, high_cut=0.9, log_scale=True,
@@ -361,6 +382,32 @@ def dose_by_severity(actions, clinician, hs, dim, n_bins=5, low_cut=0.05) -> Tup
                 rows.append({"alpha": alpha, "seed": seed, "bin": b,
                              **_bin_metrics(a[m, dim], c[c > NONZERO], low_cut)})
     return pd.DataFrame(rows), clin_df, labels
+
+
+def dose_severity_checks(actions, clinician, hs, dim=0) -> pd.DataFrame:
+    """
+    Two reported checks per alpha for dimension `dim` (replace a fire-rate gate): is the policy giving
+    more of the drug overall, and does its dose still track severity?
+      mean_dose, dose_max       mean dose over all rows (zeros included): seed mean and highest seed
+      rho_mean, rho_min, rho_max  Spearman correlation of dose with the health score, across seeds
+      clin_mean_dose, clin_rho  the clinician's values
+      dose_ratio                seed-mean dose / clinician mean dose (<= 1: no more drug overall)
+      rho_same_sign             every seed's correlation has the clinician's sign
+    """
+    from scipy.stats import spearmanr
+    ok = ~np.isnan(hs)
+    clin_rho = float(spearmanr(clinician[ok, dim], hs[ok]).statistic)
+    clin_mean = float(clinician[:, dim].mean())
+    rows = [{"alpha": a, "seed": sd, "mean_dose": float(x[:, dim].mean()),
+             "rho": float(spearmanr(x[ok, dim], hs[ok]).statistic)}
+            for a in sorted(actions) for sd, x in actions[a].items()]
+    g = pd.DataFrame(rows).groupby("alpha")
+    out = pd.DataFrame({"mean_dose": g.mean_dose.mean(), "dose_max": g.mean_dose.max(),
+                        "rho_mean": g.rho.mean(), "rho_min": g.rho.min(), "rho_max": g.rho.max()})
+    out["clin_mean_dose"], out["clin_rho"] = clin_mean, clin_rho
+    out["dose_ratio"] = out.mean_dose / clin_mean
+    out["rho_same_sign"] = (np.sign(out.rho_min) == np.sign(clin_rho)) & (np.sign(out.rho_max) == np.sign(clin_rho))
+    return out
 
 
 def plot_dose_by_severity(df, clin_df, labels, dim_name, alphas_to_show, low_cut=0.05, save_path=None):

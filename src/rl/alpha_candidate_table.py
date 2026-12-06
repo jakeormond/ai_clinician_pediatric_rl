@@ -25,17 +25,23 @@ import pandas as pd
 
 
 def degenerate_seed_gate(fluid: pd.DataFrame, vaso: pd.DataFrame,
-                         fluid_max_fire: float = 0.99, vaso_min_fire: float = 0.001) -> pd.DataFrame:
+                         fluid_max_fire: Optional[float] = 0.99, vaso_min_fire: float = 0.001,
+                         fire_col: str = "fire_rate", max_degenerate_seeds: int = 0) -> pd.DataFrame:
     """
     Per alpha, which seeds have a degenerate gate: fluid given on >= fluid_max_fire of rows
     (the fluid gate has collapsed to "always"), or vaso given on <= vaso_min_fire of rows
     (collapsed to "never"). Columns: fluid_degenerate_seeds, vaso_degenerate_seeds (counts),
-    max_fluid_fire, min_vaso_fire, clean (True when no seed is degenerate in either).
+    max_fluid_fire, min_vaso_fire, clean (True when at most `max_degenerate_seeds` seeds, fluid and
+    vaso counted together, are degenerate; the default 0 means none).
+    fire_col names the fire-rate column in both frames ("fire_rate" by default). Pass a column in which
+    doses below a data-derived floor count as "not fired" to use that definition instead; the default
+    leaves existing results unchanged.
     """
-    f = fluid.groupby("alpha")["fire_rate"].agg(max_fluid_fire="max", n_f=lambda s: int((s >= fluid_max_fire).sum()))
-    v = vaso.groupby("alpha")["fire_rate"].agg(min_vaso_fire="min", n_v=lambda s: int((s <= vaso_min_fire).sum()))
+    # fluid_max_fire=None switches the fluid check off (fluid given on nearly every row is not itself invalid)
+    f = fluid.groupby("alpha")[fire_col].agg(max_fluid_fire="max", n_f=lambda s: 0 if fluid_max_fire is None else int((s >= fluid_max_fire).sum()))
+    v = vaso.groupby("alpha")[fire_col].agg(min_vaso_fire="min", n_v=lambda s: int((s <= vaso_min_fire).sum()))
     g = f.join(v, how="inner").rename(columns={"n_f": "fluid_degenerate_seeds", "n_v": "vaso_degenerate_seeds"})
-    g["clean"] = (g.fluid_degenerate_seeds == 0) & (g.vaso_degenerate_seeds == 0)
+    g["clean"] = (g.fluid_degenerate_seeds + g.vaso_degenerate_seeds) <= max_degenerate_seeds
     return g
 
 
@@ -67,13 +73,14 @@ def first_clean_alpha(gate: pd.DataFrame, max_alpha: Optional[float] = None) -> 
 
 
 def select_final_alpha_rule(sweep: pd.DataFrame, fluid: pd.DataFrame, vaso: pd.DataFrame,
-                            occupancy_min: float = 0.95, fluid_max_fire: float = 0.99,
-                            vaso_min_fire: float = 0.001, neighbour_check: bool = False):
+                            occupancy_min: float = 0.95, fluid_max_fire: Optional[float] = 0.99,
+                            vaso_min_fire: float = 0.001, neighbour_check: bool = False,
+                            fire_col: str = "fire_rate", max_degenerate_seeds: int = 0):
     """
     The final-alpha rule. Eligible range: swept alphas below the first alpha at which ANY seed's
     own-critic advantage is <= 0. Within it, an alpha is acceptable when
       - occupancy >= occupancy_min in every seed, and
-      - no seed is degenerate (fluid fire rate < fluid_max_fire, vaso fire rate > vaso_min_fire),
+      - at most max_degenerate_seeds seeds are degenerate (default 0; fluid fire rate < fluid_max_fire, vaso fire rate > vaso_min_fire),
     at that alpha AND at every larger eligible alpha (the policy never collapses from here upward,
     which does not depend on how finely the grid is sampled). Choose the acceptable alpha with the
     highest mean SARSA advantage (ties: lower alpha).
@@ -85,7 +92,8 @@ def select_final_alpha_rule(sweep: pd.DataFrame, fluid: pd.DataFrame, vaso: pd.D
     """
     s = sweep.groupby("alpha").agg(own_min=("own_adv_norm", "min"), occ_min=("occupancy_frac", "min"),
                                    sarsa_adv_mean=("sarsa_adv_norm", "mean"))
-    g = degenerate_seed_gate(fluid, vaso, fluid_max_fire, vaso_min_fire)
+    g = degenerate_seed_gate(fluid, vaso, fluid_max_fire, vaso_min_fire, fire_col=fire_col,
+                              max_degenerate_seeds=max_degenerate_seeds)
     t = s.join(g[["clean"]].rename(columns={"clean": "nondegenerate"}), how="inner").sort_index()
     t = t[t.index <= max_eligible_alpha(sweep)].copy()
     t["occ_ok"] = t.occ_min >= occupancy_min
@@ -98,6 +106,21 @@ def select_final_alpha_rule(sweep: pd.DataFrame, fluid: pd.DataFrame, vaso: pd.D
         return None, t
     best = ok.sarsa_adv_mean.max()
     return float(ok[ok.sarsa_adv_mean >= best - 1e-12].index.min()), t
+
+
+def gate_by_fire_definition(fluid: pd.DataFrame, vaso: pd.DataFrame, fire_cols: Iterable[str],
+                            fluid_max_fire: float = 0.99, vaso_min_fire: float = 0.001) -> pd.DataFrame:
+    """
+    Degenerate-seed counts per alpha under several fire-rate definitions (columns present in both
+    frames, e.g. ["fire_rate", "fire_rate_floor"]), for reporting how much the gate depends on the
+    definition. One column per definition: seeds degenerate (fluid + vaso), plus <col>_clean.
+    """
+    out = {}
+    for c in fire_cols:
+        g = degenerate_seed_gate(fluid, vaso, fluid_max_fire, vaso_min_fire, fire_col=c)
+        out[f"{c}: degenerate seeds"] = g.fluid_degenerate_seeds + g.vaso_degenerate_seeds
+        out[f"{c}: clean"] = g.clean
+    return pd.DataFrame(out)
 
 
 def candidate_table(sweep: pd.DataFrame, fluid: pd.DataFrame, vaso: pd.DataFrame, gate: pd.DataFrame,

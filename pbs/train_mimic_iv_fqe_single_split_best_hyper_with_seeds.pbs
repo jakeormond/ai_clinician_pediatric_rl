@@ -68,7 +68,7 @@ python -u -m src.scripts.rl.reinforcement_learning \
     --split_num 0 \
     --search_variant best_hyperparameters \
     --seeds 0 1 2 3 4 \
-    --cql_alpha 0.0325 \
+    --cql_alpha 0.029 \
     --n_epochs 200 \
     --cohort sepsis \
     --unit ICU \

@@ -23,6 +23,8 @@ severity bins) are the single place these are computed; analysis code should use
 Checks:
   check_rows_aligned       same rows/actions across processors; what differs (states, rewards)
   bellman_check            each critic should be most Bellman-consistent on its own data
+  reward_fingerprint       statistics + checksums of the reward actually used; print the same thing
+                           in a training run to confirm training and evaluation use one reward
 """
 
 from __future__ import annotations
@@ -182,6 +184,42 @@ def _data_key(record: RunRecord) -> Tuple:
     if di is None or not di.is_known:
         raise ValueError(f"{record.label}: unknown data identity; cannot build its processor")
     return (di.key, reward_signature(record))
+
+
+def reward_fingerprint(p, hyperparams=None) -> Dict[str, Any]:
+    """
+    Description and checksums of the reward actually used to build `p.rl_dataset`, for comparing an
+    evaluation notebook with a training run. The statistics describe rl_dataset['rewards']; the checksums
+    cover the float32 reward vector, the done flags, the health score the reward is computed from and
+    the stay ids (so row order is covered too). Call after create_rl_dataset: in training on
+    train_processor / val_processor, in analysis on a DataStore processor. If `hyperparams` is given, the
+    reward-related entries (REWARD_KEY_PATTERNS) are included. Identical `reward_sha` means the same
+    reward, row for row.
+    """
+    import hashlib
+
+    def sha(x):
+        return hashlib.sha256(np.ascontiguousarray(x).tobytes()).hexdigest()[:12]
+
+    r32 = np.asarray(_np(p.rl_dataset["rewards"]), dtype=np.float32).reshape(-1)
+    r = r32.astype(np.float64)
+    d, m = dones(p), mortality(p)
+    q = np.quantile(r, [0.01, 0.25, 0.5, 0.75, 0.99])
+    preds = p.dynamic_deephit_predictions
+    hs = np.asarray(preds["health_score"], dtype=np.float32)
+    out = {"n_rows": int(len(r)), "n_stays": int(d.sum()),
+           "n_deaths": None if m is None else int((d & m).sum()),
+           "mean": float(r.mean()), "sd": float(r.std()), "min": float(r.min()), "max": float(r.max()),
+           "q01": float(q[0]), "q25": float(q[1]), "q50": float(q[2]), "q75": float(q[3]), "q99": float(q[4]),
+           "frac_zero": float((r == 0).mean()), "sum": float(r.sum()),
+           "mean_last_transition": float(r[d].mean()) if d.any() else None,
+           "reward_sha": sha(r32), "dones_sha": sha(d),
+           "health_score_mean": float(hs.mean()), "health_score_sha": sha(hs),
+           "stay_ids_sha": sha(np.asarray(preds["stay_ids"])) if "stay_ids" in preds else None}
+    if hyperparams is not None:
+        out["reward_hyperparams"] = {k: hyperparams[k] for k in sorted(hyperparams)
+                                     if any(pat in k.lower() for pat in REWARD_KEY_PATTERNS)}
+    return out
 
 
 def load_processors(config_manager, hyperparams):

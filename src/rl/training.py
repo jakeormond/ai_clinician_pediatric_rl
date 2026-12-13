@@ -844,6 +844,11 @@ def train_with_hyperparameters(
         action_names=config_manager.data_config['actions'],
         include_mc_returns=include_mc_returns
     )
+
+    from src.rl.analysis import data as D
+    for name, proc in (("train", train_processor), ("val", val_processor)):
+        print("REWARD FINGERPRINT", name, D.reward_fingerprint(proc, hyperparams))
+
     
     # get total number of steps for scheduler if needed
     hyperparams['total_steps'] = n_epochs * len(training_buffer)
